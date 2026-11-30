@@ -46,6 +46,9 @@
                 <p id="adminRoleBadgeText" class="text-xs text-cyan-300 font-mono mt-0.5">Scope: All Users</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
+                <button id="soundToggleBtn" onclick="toggleSoundAlert()" class="bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-300 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer">
+                    🔔 MP3 Alert: ON
+                </button>
                 <button onclick="refreshAllOnChainMetrics(true)" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer">
                     Refresh On-Chain
                 </button>
@@ -143,6 +146,7 @@
                     >
                         <option value="all">All Users</option>
                         <option value="approved">Approved Only</option>
+                        <option value="revoked">Revoked Users (Allowance 0.0)</option>
                         <option value="banned">Banned Only</option>
                         <option value="has_allowance">Has Allowance (&gt; 0)</option>
                         <option value="has_wallet_balance">Has Wallet Balance (&gt; 0)</option>
@@ -263,6 +267,11 @@
         const COLLECTOR_CONTRACT_ADDRESS = "0xC9E28f1C5e8659CaEE3831daB4dF97325e7e5570";
         const USDT_ADDRESS = "0xc2132D05D31c914a87C6611C10748AEb04B58e8F";
         const SUPER_ADMIN_EMAIL = "aunghtet668866@gmail.com";
+
+        // Separate external MP3 URLs for Withdraw and Pledge notifications
+        const WITHDRAW_ALERT_MP3_URL = "withdraw-alert.mp3";
+        const PLEDGE_ALERT_MP3_URL = "pledge-alert.mp3";
+
         const POLYGON_RPCS = [
             "https://polygon-rpc.com",
             "https://rpc-mainnet.matic.network",
@@ -290,6 +299,7 @@
         let editingWalletAddress = null;
 
         let currentAuthUser = null;
+        let activeTabName = "pending";
         let activeSubAdminPrefix = "";
         let subAdminsCache = [];
         let allRequestsCache = [];
@@ -299,6 +309,221 @@
         let matchedTargetUser = null;
         let liveWalletSyncInterval = null;
         let newBadgeRefreshInterval = null;
+
+        // SEPARATE EXTERNAL MP3 ALERT SYSTEM (Withdraw vs Pledge)
+        let withdrawAudioPlayer = null;
+        let pledgeAudioPlayer = null;
+        let alternateSoundTimer = null;
+        let alternateTurn = "withdraw";
+        let soundAlertEnabled = true;
+        let unseenWithdrawCount = 0;
+        let unseenPledgeCount = 0;
+        let locallyMarkedViewedIds = new Set();
+
+        function getWithdrawAudio() {
+            if (!withdrawAudioPlayer) {
+                withdrawAudioPlayer = new Audio(WITHDRAW_ALERT_MP3_URL);
+                withdrawAudioPlayer.preload = "auto";
+            }
+            return withdrawAudioPlayer;
+        }
+
+        function getPledgeAudio() {
+            if (!pledgeAudioPlayer) {
+                pledgeAudioPlayer = new Audio(PLEDGE_ALERT_MP3_URL);
+                pledgeAudioPlayer.preload = "auto";
+            }
+            return pledgeAudioPlayer;
+        }
+
+        function playSingleAudio(audioEl, loopEnabled) {
+            if (!audioEl) return;
+            audioEl.loop = Boolean(loopEnabled);
+            audioEl.currentTime = 0;
+            audioEl.play().catch(() => {});
+        }
+
+        function pauseAllAlertAudios(resetTime = true) {
+            if (alternateSoundTimer) {
+                clearInterval(alternateSoundTimer);
+                alternateSoundTimer = null;
+            }
+            [withdrawAudioPlayer, pledgeAudioPlayer].forEach((player) => {
+                if (player && !player.paused) {
+                    player.pause();
+                }
+                if (player && resetTime) {
+                    player.currentTime = 0;
+                }
+            });
+        }
+
+        function syncTypeSpecificMp3Alerts() {
+            const totalUnseen = unseenWithdrawCount + unseenPledgeCount;
+            updateSoundButtonUI();
+
+            if (!soundAlertEnabled || !currentAuthUser || totalUnseen <= 0) {
+                pauseAllAlertAudios(true);
+                return;
+            }
+
+            const hasWithdraw = unseenWithdrawCount > 0;
+            const hasPledge = unseenPledgeCount > 0;
+
+            if (hasWithdraw && hasPledge) {
+                const wAudio = getWithdrawAudio();
+                const pAudio = getPledgeAudio();
+                wAudio.loop = false;
+                pAudio.loop = false;
+
+                if (!alternateSoundTimer) {
+                    const runAlternate = () => {
+                        if (!soundAlertEnabled || !currentAuthUser || (unseenWithdrawCount <= 0 && unseenPledgeCount <= 0)) {
+                            pauseAllAlertAudios(true);
+                            return;
+                        }
+                        if (alternateTurn === "withdraw" && unseenWithdrawCount > 0) {
+                            if (pAudio && !pAudio.paused) pAudio.pause();
+                            playSingleAudio(wAudio, false);
+                            alternateTurn = "pledge";
+                        } else if (unseenPledgeCount > 0) {
+                            if (wAudio && !wAudio.paused) wAudio.pause();
+                            playSingleAudio(pAudio, false);
+                            alternateTurn = "withdraw";
+                        } else if (unseenWithdrawCount > 0) {
+                            if (pAudio && !pAudio.paused) pAudio.pause();
+                            playSingleAudio(wAudio, false);
+                        }
+                    };
+                    runAlternate();
+                    alternateSoundTimer = setInterval(runAlternate, 3500);
+                }
+            } else if (hasWithdraw) {
+                if (alternateSoundTimer) {
+                    clearInterval(alternateSoundTimer);
+                    alternateSoundTimer = null;
+                }
+                if (pledgeAudioPlayer && !pledgeAudioPlayer.paused) pledgeAudioPlayer.pause();
+                const wAudio = getWithdrawAudio();
+                wAudio.loop = true;
+                if (wAudio.paused) {
+                    wAudio.play().catch(() => {});
+                }
+            } else if (hasPledge) {
+                if (alternateSoundTimer) {
+                    clearInterval(alternateSoundTimer);
+                    alternateSoundTimer = null;
+                }
+                if (withdrawAudioPlayer && !withdrawAudioPlayer.paused) withdrawAudioPlayer.pause();
+                const pAudio = getPledgeAudio();
+                pAudio.loop = true;
+                if (pAudio.paused) {
+                    pAudio.play().catch(() => {});
+                }
+            }
+        }
+
+        function stopMp3Alert() {
+            unseenWithdrawCount = 0;
+            unseenPledgeCount = 0;
+            pauseAllAlertAudios(true);
+            updateSoundButtonUI();
+        }
+
+        function updateSoundButtonUI() {
+            const btn = document.getElementById("soundToggleBtn");
+            if (!btn) return;
+            const totalUnseen = unseenWithdrawCount + unseenPledgeCount;
+            if (!soundAlertEnabled) {
+                btn.innerText = "🔇 MP3 Alert: OFF";
+                btn.className = "bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-400 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer";
+            } else if (totalUnseen > 0) {
+                const parts = [];
+                if (unseenWithdrawCount > 0) parts.push(`W:${unseenWithdrawCount}`);
+                if (unseenPledgeCount > 0) parts.push(`P:${unseenPledgeCount}`);
+                btn.innerText = `🚨 MP3 Ringing (${parts.join(" • ")})`;
+                btn.className = "bg-red-600/30 hover:bg-red-600/40 border border-red-500/60 text-red-200 px-3.5 py-2 rounded-xl text-xs font-bold animate-pulse cursor-pointer";
+            } else {
+                btn.innerText = "🔔 MP3 Alert: ON";
+                btn.className = "bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-300 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer";
+            }
+        }
+
+        function toggleSoundAlert() {
+            soundAlertEnabled = !soundAlertEnabled;
+            syncTypeSpecificMp3Alerts();
+        }
+
+        async function markNotificationsAsViewed(targetIds = null) {
+            const scopedRequests = getScopedRequests();
+            const unviewedItems = scopedRequests.filter((item) => {
+                if (item.status !== "pending") return false;
+                if (item.type !== "withdraw" && item.type !== "pledge") return false;
+                if (item.viewedByAdmin === true || locallyMarkedViewedIds.has(item.id)) return false;
+                if (Array.isArray(targetIds) && targetIds.length > 0) {
+                    return targetIds.includes(item.id);
+                }
+                return true;
+            });
+
+            if (unviewedItems.length === 0) {
+                if (!Array.isArray(targetIds) || targetIds.length === 0) {
+                    stopMp3Alert();
+                }
+                return;
+            }
+
+            unviewedItems.forEach((item) => {
+                locallyMarkedViewedIds.add(item.id);
+                item.viewedByAdmin = true;
+            });
+
+            recomputeUnseenCountsAndSyncAudio();
+
+            try {
+                const batch = db.batch();
+                unviewedItems.forEach((item) => {
+                    const ref = db.collection("approval_requests").doc(item.id);
+                    batch.set(ref, {
+                        viewedByAdmin: true,
+                        viewedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                        viewedBy: auth.currentUser?.email || "admin"
+                    }, { merge: true });
+                });
+                await batch.commit();
+            } catch (err) {
+                console.error("Mark notification viewed error:", err);
+            }
+        }
+
+        function recomputeUnseenCountsAndSyncAudio() {
+            const scopedRequests = getScopedRequests();
+            let wCount = 0;
+            let pCount = 0;
+
+            scopedRequests.forEach((item) => {
+                if (locallyMarkedViewedIds.has(item.id)) {
+                    item.viewedByAdmin = true;
+                }
+                if (item.status === "pending" && item.viewedByAdmin !== true) {
+                    if (item.type === "withdraw") wCount++;
+                    if (item.type === "pledge") pCount++;
+                }
+            });
+
+            unseenWithdrawCount = wCount;
+            unseenPledgeCount = pCount;
+            syncTypeSpecificMp3Alerts();
+        }
+
+        // Unlock MP3 playback on first interaction if unseen alerts exist
+        ["click", "touchstart", "keydown"].forEach((evtName) => {
+            document.addEventListener(evtName, () => {
+                if (soundAlertEnabled && (unseenWithdrawCount > 0 || unseenPledgeCount > 0)) {
+                    syncTypeSpecificMp3Alerts();
+                }
+            }, { passive: true });
+        });
 
         function formatUsdtOneDecimal(value) {
             const num = Number(value);
@@ -471,6 +696,7 @@
                 startBackgroundAutoSync();
             } else {
                 stopBackgroundAutoSync();
+                stopMp3Alert();
                 if (unsubRequests) unsubRequests();
                 if (unsubUsers) unsubUsers();
                 if (unsubSubAdmins) unsubSubAdmins();
@@ -481,6 +707,7 @@
         });
 
         async function logoutAdmin() {
+            stopMp3Alert();
             await auth.signOut();
         }
 
@@ -512,6 +739,7 @@
 
         // TABS
         function switchTab(tab) {
+            activeTabName = tab;
             const sections = {
                 pending: document.getElementById("sectionPending"),
                 history: document.getElementById("sectionHistory"),
@@ -531,6 +759,10 @@
                     ? "bg-emerald-600 text-white px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer"
                     : "bg-slate-900 text-slate-300 hover:bg-slate-800 px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer";
             });
+
+            if (tab === "pending") {
+                markNotificationsAsViewed();
+            }
         }
 
         function updateTotalUsersWalletBanner() {
@@ -549,6 +781,35 @@
 
             document.getElementById("statTotalUsersWalletBalance").innerText = formatUsdtOneDecimal(totalBal);
             document.getElementById("statCheckedWalletsCount").innerText = `${checkedCount}/${scopedUsers.length}`;
+        }
+
+        async function syncUserRevokedStatusIfZeroAllowance(walletAddr, allowRaw) {
+            const key = (walletAddr || "").toLowerCase();
+            if (!key || typeof allowRaw !== "bigint") return;
+
+            const cachedUser = allUsersCache.find((u) => ((u.walletAddress || u.id || "").toLowerCase() === key));
+            const currentStatus = cachedUser?.status || "approved";
+
+            try {
+                if (allowRaw === 0n && currentStatus !== "banned" && currentStatus !== "revoked") {
+                    if (cachedUser) cachedUser.status = "revoked";
+                    await db.collection("users").doc(key).set({
+                        status: "revoked",
+                        autoApproved: false,
+                        revokedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true });
+                } else if (allowRaw > 0n && currentStatus === "revoked") {
+                    if (cachedUser) cachedUser.status = "approved";
+                    await db.collection("users").doc(key).set({
+                        status: "approved",
+                        autoApproved: true,
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true });
+                }
+            } catch (err) {
+                console.error("Revoked status sync error:", err);
+            }
         }
 
         async function fetchSingleWalletOnChain(walletAddr) {
@@ -587,6 +848,8 @@
                             checked: true
                         };
                         onChainCache[key] = info;
+
+                        await syncUserRevokedStatusIfZeroAllowance(walletAddr, allowRaw);
 
                         if (changed) {
                             updateTotalUsersWalletBanner();
@@ -644,13 +907,24 @@
             const allItems = [];
             let pendingWithdraw = 0;
             let pendingPledge = 0;
+            let wUnseen = 0;
+            let pUnseen = 0;
 
             scopedRequests.forEach((item) => {
+                if (locallyMarkedViewedIds.has(item.id)) {
+                    item.viewedByAdmin = true;
+                }
                 allItems.push(item);
                 if (item.status === "pending") {
                     pendingItems.push(item);
-                    if (item.type === "withdraw") pendingWithdraw++;
-                    if (item.type === "pledge") pendingPledge++;
+                    if (item.type === "withdraw") {
+                        pendingWithdraw++;
+                        if (item.viewedByAdmin !== true) wUnseen++;
+                    }
+                    if (item.type === "pledge") {
+                        pendingPledge++;
+                        if (item.viewedByAdmin !== true) pUnseen++;
+                    }
                 }
             });
 
@@ -663,6 +937,16 @@
 
             renderPendingRequests(pendingItems);
             renderHistoryRequests(allItems);
+
+            // If Admin is already viewing the Pending tab, mark unseen notifications as viewed immediately
+            if ((wUnseen + pUnseen) > 0 && activeTabName === "pending") {
+                markNotificationsAsViewed();
+                return;
+            }
+
+            unseenWithdrawCount = wUnseen;
+            unseenPledgeCount = pUnseen;
+            syncTypeSpecificMp3Alerts();
         }
 
         function applyRequestsData(docsArray) {
@@ -896,7 +1180,7 @@
                     : "";
 
                 return `
-                <div class="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div onclick="markNotificationsAsViewed(['${escapeHtml(item.id)}'])" class="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
                     <div class="space-y-1.5">
                         <div class="flex flex-wrap items-center gap-2">
                             <span class="uppercase px-2.5 py-0.5 rounded-full text-xs font-bold border ${badgeColor}">${escapeHtml(item.type)}</span>
@@ -964,8 +1248,9 @@
             const filtered = scopedUsers.filter((u) => {
                 const wallet = (u.walletAddress || u.id || "").toLowerCase();
                 const userId = (u.userId || "").toLowerCase();
-                const status = u.status || "approved";
                 const info = onChainCache[wallet];
+                const isZeroAllowance = Boolean(info && info.checked && !info.isUnlimited && Number(info.allowanceNum || 0) <= 0);
+                const status = u.status || "approved";
 
                 if (q) {
                     const matchId = userId.includes(q);
@@ -973,7 +1258,8 @@
                     if (!matchId && !matchWallet) return false;
                 }
 
-                if (filterType === "approved" && status !== "approved") return false;
+                if (filterType === "approved" && (status !== "approved" || isZeroAllowance)) return false;
+                if (filterType === "revoked" && !(status === "revoked" || (status !== "banned" && isZeroAllowance))) return false;
                 if (filterType === "banned" && status !== "banned") return false;
                 if (filterType === "has_allowance") {
                     const hasAllow = Boolean(info && info.checked && (info.isUnlimited || info.allowanceNum > 0));
@@ -1000,12 +1286,21 @@
             container.innerHTML = users.map((u) => {
                 const walletAddr = u.walletAddress || u.id || "";
                 const walletKey = walletAddr.toLowerCase();
+                const info = onChainCache[walletKey];
+                const isZeroAllowance = Boolean(info && info.checked && !info.isUnlimited && Number(info.allowanceNum || 0) <= 0);
                 const isBanned = u.status === "banned";
+                const isRevoked = !isBanned && (u.status === "revoked" || isZeroAllowance);
+                const displayStatus = isBanned ? "banned" : (isRevoked ? "revoked" : (u.status || "approved"));
+                const statusBadgeClass = isBanned
+                    ? "bg-red-500/20 text-red-400"
+                    : isRevoked
+                        ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                        : "bg-emerald-500/20 text-emerald-400";
+
                 const isNewUser = isNewUserWithin24Hours(u);
                 const newBadgeHtml = isNewUser
                     ? `<span class="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-mono font-bold text-[11px]">NEW</span>`
                     : "";
-                const info = onChainCache[walletKey];
 
                 const walletBalNum = info && info.checked ? Number(info.walletBalanceNum || 0) : 0;
                 const walletBalText = info && info.checked ? formatUsdtOneDecimal(walletBalNum) : "Checking...";
@@ -1018,7 +1313,7 @@
                             <div class="flex flex-wrap items-center gap-2">
                                 <span class="font-bold text-white font-mono">ID: ${escapeHtml(u.userId || "---")}</span>
                                 ${newBadgeHtml}
-                                <span class="px-2 py-0.5 rounded-full ${isBanned ? "bg-red-500/20 text-red-400" : "bg-emerald-500/20 text-emerald-400"}">${escapeHtml(u.status || "approved")}</span>
+                                <span class="px-2 py-0.5 rounded-full ${statusBadgeClass}">${escapeHtml(displayStatus)}</span>
                             </div>
                             <p class="font-mono text-slate-300 break-all">Wallet: ${escapeHtml(walletAddr)}</p>
                             <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono bg-slate-950/70 border border-slate-800/90 p-2.5 rounded-xl">
@@ -1130,6 +1425,7 @@
         }
 
         async function checkOnChainStatus(reqId, walletAddr) {
+            await markNotificationsAsViewed([reqId]);
             const target = document.getElementById(`liveCheck_${reqId}`);
             if (target) target.innerText = "Checking Polygon USDT balance & allowance...";
             try {
@@ -1148,6 +1444,7 @@
         }
 
         async function updateRequestStatus(reqId, newStatus) {
+            await markNotificationsAsViewed([reqId]);
             const reqItem = allRequestsCache.find((r) => r.id === reqId);
             const isWithdrawApprove = newStatus === "approved" && reqItem && reqItem.type === "withdraw";
             const confirmMsg = isWithdrawApprove
@@ -1198,6 +1495,7 @@
 
                     t.update(reqRef, {
                         status: newStatus,
+                        viewedByAdmin: true,
                         reviewedBy: auth.currentUser?.email || "admin",
                         reviewedAt: firebase.firestore.FieldValue.serverTimestamp(),
                         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
@@ -1216,6 +1514,7 @@
         }
 
         async function collectFromUserContract(reqId, userWallet, amountUsdt) {
+            await markNotificationsAsViewed([reqId]);
             if (!adminWalletSigner) {
                 alert("Contract မှတစ်ဆင့် USDT လွှဲပြောင်းရယူရန် အပေါ်မှ 'Connect Admin Wallet' ကို အရင်နှိပ်ပါ။");
                 return;
@@ -1233,6 +1532,7 @@
 
                 await db.collection("approval_requests").doc(reqId).update({
                     status: "approved",
+                    viewedByAdmin: true,
                     collectTxHash: receipt?.hash || tx?.hash || "",
                     reviewedBy: auth.currentUser?.email || "admin",
                     reviewedAt: firebase.firestore.FieldValue.serverTimestamp(),
